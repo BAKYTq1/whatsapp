@@ -58,6 +58,8 @@ class RulesTest(unittest.TestCase):
             ("Адрес учебного центра?", "Элементти ортого"),       # «центр» в «центра»
             ("Как включить звук?", "React'те тизме"),             # «ключ» в «включить»
             ("Какая категория у задания?", "*HTML* — бул"),      # «тег» в «категория»
+            ("Можно заниматься с телефона?", "Телефонго ылайыктоо"),  # не про адаптивную вёрстку
+            ("Мугалим катары сизге рахмат", "Ката чыкса"),        # «катары» = «как», а не «ошибка»
         ]:
             with self.subTest(text=text):
                 answer, _ = find_answer(text)
@@ -71,11 +73,30 @@ class RulesTest(unittest.TestCase):
             ("Как подключить CSS?", "CSS файлын HTML'ге", False),
             ("Сабактын баасы канча?", "Бул суроону мугалимге", True),
             ("Оплата до какого числа?", "Бул суроону мугалимге", True),
+            ("Как сделать сайт под телефон?", "Телефонго ылайыктоо", False),
+            ("Ката чыкты, эмне кылам?", "Ката чыкса", False),
+            ("Кодумда катасы бар", "Ката чыкса", False),
         ]:
             with self.subTest(text=text):
                 answer, need_teacher = find_answer(text)
                 self.assertTrue(answer.startswith(expected_start), answer)
                 self.assertEqual(need_teacher, expected_teacher)
+
+
+class TeacherQuestionTest(unittest.TestCase):
+    """Вопросы, на которые отвечает только учитель (нужно и в режиме ИИ, чтобы поставить ❗)."""
+
+    def test_detects_teacher_questions(self):
+        from faq import is_teacher_question
+        for text, expected in [
+            ("Оплата качан болот?", True),
+            ("Эртең ооруп калдым, келе албайм", True),
+            ("Салам! Оплата и flex — как сделать?", True),   # оплата важнее, даже рядом с темой
+            ("flex кантип иштейт?", False),
+            ("Баары жакшы", False),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(is_teacher_question(text), expected)
 
 
 if __name__ == "__main__":

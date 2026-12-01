@@ -164,5 +164,77 @@ class BroadcastTest(BotTestCase):
         self.assertEqual(self.checkins_sent_to(), [AIBEK, NURAI])
 
 
+class AiRepliesTest(BotTestCase):
+    """Режим ИИ. Вместо Gemini — заготовленный ответ, всё остальное настоящее."""
+
+    def setUp(self):
+        super().setUp()
+        self.ai_answer = "display: flex колдонуңуз 🙂"
+        self.ai_calls = 0
+        patches = [
+            mock.patch.object(bot, "REPLY_MODE", "ai"),
+            mock.patch.object(bot, "AI_ENABLED", True),
+            mock.patch.object(bot, "GEMINI_API_KEY", "test-key"),
+            mock.patch.object(bot, "_gemini", side_effect=self._fake_ai),
+            mock.patch.dict(bot._daily, clear=True),
+            mock.patch.dict(bot._history, clear=True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _fake_ai(self, messages: list) -> str:
+        self.ai_calls += 1
+        return self.ai_answer
+
+    def student_says(self, text: str, n: int):
+        self.post_webhook(webhook_body(AIBEK, text, f"wamid.{self.id()}.{n}"))
+
+    def replies_to_student(self) -> list:
+        return [p["text"]["body"] for p in self.sent if p["to"] == AIBEK and p["type"] == "text"]
+
+    def reports_to_teacher(self) -> list:
+        return [p["text"]["body"] for p in self.sent if p["to"] == TEACHER and p["type"] == "text"]
+
+    # ---------- ❗ «Нужен ваш ответ» ----------
+    def test_payment_question_is_flagged_for_teacher(self):
+        self.ai_answer = "Жакшы суроо! Азыр айтып берем."
+        self.student_says("Оплата качан болот?", 1)
+        self.assertIn("❗", self.reports_to_teacher()[0])
+
+    def test_ai_passing_question_to_teacher_is_flagged(self):
+        self.ai_answer = "Бул суроону мугалимге жөнөтөм, ал өзү жооп берет."
+        self.student_says("Менде бир жеке суроо бар", 1)
+        self.assertIn("❗", self.reports_to_teacher()[0])
+
+    def test_ordinary_ai_answer_is_not_flagged(self):
+        self.student_says("flex кантип иштейт?", 1)
+        report = self.reports_to_teacher()[0]
+        self.assertIn(self.ai_answer, report)
+        self.assertNotIn("❗", report)
+
+    # ---------- Дневной лимит ИИ ----------
+    def test_after_ai_limit_student_still_gets_rules_answer(self):
+        with mock.patch.object(bot, "AI_DAILY_LIMIT", 1):
+            self.student_says("flex кантип?", 1)
+            self.student_says("flex кантип?", 2)
+        self.assertEqual(self.ai_calls, 1)
+        replies = self.replies_to_student()
+        self.assertEqual(len(replies), 2)
+        self.assertTrue(replies[1].startswith("*Flexbox*"), replies[1])
+
+    def test_rude_message_does_not_use_ai_limit(self):
+        with mock.patch.object(bot, "AI_DAILY_LIMIT", 1):
+            self.student_says("ты дебил", 1)
+            self.student_says("flex кантип?", 2)
+        self.assertEqual(self.ai_calls, 1)
+
+    def test_rules_mode_has_no_daily_limit(self):
+        with mock.patch.object(bot, "REPLY_MODE", "rules"), mock.patch.object(bot, "AI_DAILY_LIMIT", 1):
+            self.student_says("flex кантип?", 1)
+            self.student_says("grid кантип?", 2)
+        self.assertEqual(len(self.replies_to_student()), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

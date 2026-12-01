@@ -102,7 +102,9 @@ RULES = [
                   "```.card {\n  padding: 16px;\n  margin: 20px;\n}```",
     },
     {
-        "words": ["адаптив", "media", "медиа", "телефон", "мобил"],
+        # просто «телефон» не пишем: он ловит «можно заниматься с телефона?»
+        "words": ["адаптив", "media", "медиа", "под телефон", "телефонго ылайык", "мобильная версия",
+                  "мобильной версии", "мобильную версию", "мобилдик версия"],
         "answer": "Телефонго ылайыктоо үчүн media query:\n"
                   "```@media (max-width: 768px) {\n  .menu { display: none; }\n}```",
     },
@@ -153,7 +155,9 @@ RULES = [
                   "  const data = await res.json();\n  console.log(data);\n}```",
     },
     {
-        "words": ["ошибка", "ката", "error", "иштебей", "не работает", "undefined", "null"],
+        # просто «ката» не пишем: он ловит «катары» (= «как»), «катар» (= «ряд»)
+        "words": ["ошибка", "ката чык", "ката бар", "ката бер", "катасы", "катаны", "катага", "каталар",
+                  "катабы", "error", "иштебей", "не работает", "undefined", "null"],
         "general": True,   # общая тема: если есть более точная — отвечаем по ней
         "answer": "Ката чыкса:\n1) Браузерде F12 → *Console* ачып, кызыл катаны окуңуз.\n"
                   "2) Кайсы сапта экенин караңыз.\n3) Ката текстин мага же мугалимге жөнөтүңүз — "
@@ -541,6 +545,12 @@ def _keyword_pattern(word: str):
 
 
 _RULE_PATTERNS = [(rule, [_keyword_pattern(w) for w in rule["words"]]) for rule in RULES]
+
+
+def is_teacher_question(text: str) -> bool:
+    """Оплата, расписание, пропуски и т.п. (правила с "teacher": True) — отвечает только учитель."""
+    t = _norm(text)
+    return any(p.search(t) for rule, patterns in _RULE_PATTERNS if rule.get("teacher") for p in patterns)
 
 
 def find_answer(text: str):

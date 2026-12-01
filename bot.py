@@ -27,7 +27,7 @@ from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 from flask import Flask, abort, request
 
-from faq import RUDE_ANSWER, find_answer, is_rude
+from faq import RUDE_ANSWER, find_answer, is_rude, is_teacher_question
 
 load_dotenv()
 
@@ -77,6 +77,8 @@ SYSTEM_PROMPT = f"""Ты — помощник преподавателя в уч
 - Если вопрос не про учёбу и не про программирование — вежливо скажи, что помогаешь только по курсу.
 - Если не уверен в ответе, или вопрос про оценки, оплату, расписание, пропуски или личную проблему — не выдумывай: скажи, что передашь вопрос преподавателю и он ответит сам.
 - Никогда не выдумывай факты о курсе, датах и ценах."""
+# Если в ответе ИИ упомянут учитель («мугалимге жөнөтөм», «передам преподавателю») — ставим вам ❗
+TEACHER_MENTION = re.compile(r"мугалим|преподавател|учител", re.IGNORECASE)
 API_URL = f"https://graph.facebook.com/v23.0/{PHONE_NUMBER_ID}/messages"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -321,10 +323,6 @@ def handle_student_message(phone: str, name: str, msg: dict):
         forward_to_teacher(name, phone, text)
         return
 
-    if not ai_allowed(phone):
-        forward_to_teacher(name, phone, text + "\n\n(лимит ответов бота на сегодня исчерпан — ответьте сами)")
-        return
-
     if is_rude(text):
         # Грубость: ИИ не зовём, отвечаем спокойно и сразу сообщаем преподавателю
         log.info("Грубое сообщение от %s", name)
@@ -334,13 +332,19 @@ def handle_student_message(phone: str, name: str, msg: dict):
 
     answer, source, need_teacher = None, "", False
     if REPLY_MODE == "ai" and AI_ENABLED:
-        try:
-            answer, source = ask_ai(phone, name, text), "🤖 ИИ ответил"
-        except Exception as e:  # noqa: BLE001
-            log.error("Ошибка ИИ для %s: %s — отвечаю по правилам", name, e)
+        if not ai_allowed(phone):
+            # Лимит — только на платный ИИ: ученик всё равно получит ответ по шаблону
+            source = " (лимит ИИ на сегодня исчерпан)"
+        else:
+            try:
+                answer, source = ask_ai(phone, name, text), "🤖 ИИ ответил"
+                # ИИ по просьбе в SYSTEM_PROMPT говорит «передам преподавателю» — тогда тоже нужен ваш ответ
+                need_teacher = is_teacher_question(text) or bool(TEACHER_MENTION.search(answer))
+            except Exception as e:  # noqa: BLE001
+                log.error("Ошибка ИИ для %s: %s — отвечаю по правилам", name, e)
     if answer is None:
         answer, need_teacher = find_answer(text)
-        source = "📋 Бот ответил по шаблону"
+        source = "📋 Бот ответил по шаблону" + source
 
     send_text(phone, answer)
     note = "\n\n❗ Нужен ваш ответ" if need_teacher else ""
