@@ -17,6 +17,8 @@
 5. Создайте **постоянный токен**: Business Settings → System Users → создать пользователя →
    Generate token с правами `business_management`, `whatsapp_business_messaging` и `whatsapp_business_management`.
 6. Добавьте способ оплаты в WhatsApp Manager: сообщения платные, обычно это центы за штуку.
+7. Скопируйте **App secret**: App settings → Basic → App secret → Show. Это `APP_SECRET` в `.env`:
+   по нему бот проверяет, что сообщения пришли от Meta, а не от чужого человека.
 
 ## Шаг 2. Создайте 2 шаблона сообщений
 Откройте WhatsApp Manager → Message Templates → Create. Категория **Utility**.
@@ -51,14 +53,16 @@ gunicorn bot:app --workers 1 --bind 0.0.0.0:8000
 ## Шаг 5. Подключите webhook
 В Meta: WhatsApp → Configuration → Webhook:
 - Callback URL: `https://ваш-адрес/webhook`
-- Verify token: то же, что `VERIFY_TOKEN` в `.env`
+- Verify token: то же, что `VERIFY_TOKEN` в `.env` (придумайте длинный случайный, не берите из примера)
 - Подпишитесь на поле **messages**.
 
 ## Как пользоваться
 - Рассылка уходит сама по расписанию.
 - Ответ ученика приходит вам: «📩 Айбек (+996...): текст».
-- Чтобы отправить рассылку прямо сейчас, напишите боту `/рассылка` со своего номера.
+- Чтобы отправить рассылку прямо сейчас, напишите боту `/рассылка` со своего номера
+  или откройте `https://ваш-адрес/send?key=<VERIFY_TOKEN>`.
 - Новый ученик: добавьте строку в `students.csv`, перезапускать бота не нужно.
+- Поменяли ответы или слова в `faq.py` — запустите проверку: `python -m unittest`.
 
 ## Важно
 - Первое сообщение от бота каждому человеку должно быть утверждённым шаблоном. Это правило WhatsApp.

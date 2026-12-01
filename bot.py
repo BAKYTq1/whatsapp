@@ -12,6 +12,8 @@ WhatsApp-бот для учеников.
 """
 
 import csv
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -32,7 +34,9 @@ load_dotenv()
 # ---------- Настройки (берутся из файла .env) ----------
 TOKEN = os.environ["WHATSAPP_TOKEN"]                 # постоянный токен из Meta
 PHONE_NUMBER_ID = os.environ["PHONE_NUMBER_ID"]      # ID номера бота в Meta
-VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "moi-sekret-123")
+VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "").strip()   # ваш секрет: для webhook и ссылки /send
+APP_SECRET = os.environ.get("APP_SECRET", "").strip()       # App secret из Meta: проверка, что webhook прислала Meta
+WEAK_TOKENS = {"", "moi-sekret-123"}                        # пустой или из примера — /send с ним не работает
 TEACHER_PHONE = os.environ["TEACHER_PHONE"]          # ваш номер, например 996555123456
 
 TEMPLATE_STUDENT = os.environ.get("TEMPLATE_STUDENT", "okuu_tekshiruu")
@@ -152,18 +156,38 @@ def clean_for_template(text: str, limit: int = 900) -> str:
 
 
 # ---------- Рассылка по расписанию ----------
+_broadcast_lock = threading.Lock()   # две рассылки одновременно = каждый ученик получит сообщение дважды
+
+
 def send_checkin_to_all():
-    students = load_students()
-    log.info("Рассылка: %d учеников", len(students))
-    ok = 0
-    for phone, name in students.items():
-        try:
-            send_template(phone, TEMPLATE_STUDENT, [name], STUDENT_LANG)
-            ok += 1
-        except Exception as e:  # noqa: BLE001
-            log.error("Не удалось отправить %s (%s): %s", name, phone, e)
-    log.info("Отправлено: %d из %d", ok, len(students))
-    return ok, len(students)
+    """Возвращает (отправлено, всего) или None, если другая рассылка ещё идёт."""
+    if not _broadcast_lock.acquire(blocking=False):
+        log.warning("Рассылка уже идёт — повторный запуск пропущен")
+        return None
+    try:
+        students = load_students()
+        log.info("Рассылка: %d учеников", len(students))
+        ok = 0
+        for phone, name in students.items():
+            try:
+                send_template(phone, TEMPLATE_STUDENT, [name], STUDENT_LANG)
+                ok += 1
+            except Exception as e:  # noqa: BLE001
+                log.error("Не удалось отправить %s (%s): %s", name, phone, e)
+        log.info("Отправлено: %d из %d", ok, len(students))
+        return ok, len(students)
+    finally:
+        _broadcast_lock.release()
+
+
+def handle_teacher_message(msg: dict):
+    text = msg["text"]["body"].strip().lower() if msg.get("type") == "text" else ""
+    if text == "/рассылка":
+        result = send_checkin_to_all()
+        if result is None:
+            send_text(TEACHER_PHONE, "⏳ Рассылка уже идёт, дождитесь её окончания")
+        else:
+            send_text(TEACHER_PHONE, f"✅ Рассылка отправлена: {result[0]} из {result[1]}")
 
 
 # ---------- Пересылка ответов учителю ----------
@@ -330,43 +354,53 @@ def safe(fn, *args):
         log.error("Ошибка обработки: %s", e)
 
 
+def run_in_background(fn, *args):
+    """Долгую работу — в фоне, чтобы WhatsApp сразу получил «ok» и не слал повторы."""
+    threading.Thread(target=safe, args=(fn, *args), daemon=True).start()
+
+
+def same_secret(given: str, expected: str) -> bool:
+    return hmac.compare_digest(given.encode(), expected.encode())
+
+
 # ---------- Webhook (сюда WhatsApp присылает ответы) ----------
+def signature_ok() -> bool:
+    """Запрос точно от Meta: она подписывает тело запроса вашим App secret."""
+    if not APP_SECRET:
+        return True   # проверить нечем — при запуске в лог пишется предупреждение
+    expected = "sha256=" + hmac.new(APP_SECRET.encode(), request.get_data(), hashlib.sha256).hexdigest()
+    return same_secret(request.headers.get("X-Hub-Signature-256", ""), expected)
+
+
 @app.get("/webhook")
 def verify():
-    if (request.args.get("hub.mode") == "subscribe"
-            and request.args.get("hub.verify_token") == VERIFY_TOKEN):
+    if (VERIFY_TOKEN and request.args.get("hub.mode") == "subscribe"
+            and same_secret(request.args.get("hub.verify_token", ""), VERIFY_TOKEN)):
         return request.args.get("hub.challenge", "")
     abort(403)
 
 
 @app.post("/webhook")
 def incoming():
+    if not signature_ok():
+        log.warning("Webhook: запрос без правильной подписи Meta — отклонён")
+        abort(403)
     data = request.get_json(silent=True) or {}
     students = load_students()
+    teacher = normalize_phone(TEACHER_PHONE)
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             for msg in change.get("value", {}).get("messages", []):
-                phone = normalize_phone(msg.get("from", ""))
-                if phone == normalize_phone(TEACHER_PHONE):
-                    # Команды учителя
-                    if msg.get("type") == "text" and msg["text"]["body"].strip().lower() == "/рассылка":
-                        send_checkin_to_all()
-                        send_text(TEACHER_PHONE, "✅ Рассылка отправлена")
-                    continue
                 if already_seen(msg.get("id", "")):
-                    continue
-                if phone in students:
-                    # Отвечаем в фоне, чтобы WhatsApp сразу получил «ok» и не слал повторы
-                    threading.Thread(
-                        target=safe, args=(handle_student_message, phone, students[phone], msg), daemon=True
-                    ).start()
+                    continue   # WhatsApp прислал это сообщение повторно
+                phone = normalize_phone(msg.get("from", ""))
+                if phone == teacher:
+                    run_in_background(handle_teacher_message, msg)
+                elif phone in students:
+                    run_in_background(handle_student_message, phone, students[phone], msg)
                 else:
                     # Незнакомым номерам ИИ не отвечает — только пересылаем вам
-                    threading.Thread(
-                        target=safe,
-                        args=(forward_to_teacher, "Неизвестный номер", phone, describe_message(msg)),
-                        daemon=True,
-                    ).start()
+                    run_in_background(forward_to_teacher, "Неизвестный номер", phone, describe_message(msg))
     return "ok"
 
 
@@ -375,13 +409,16 @@ def health():
     return f"Бот работает. Учеников: {len(load_students())}"
 
 
-@app.get("/send")
+@app.route("/send", methods=["GET", "POST"])
 def send_now():
-    """Запустить рассылку из браузера: /send?key=<VERIFY_TOKEN>"""
-    if request.args.get("key") != VERIFY_TOKEN:
+    """Запустить рассылку из браузера или cron: /send?key=<VERIFY_TOKEN>"""
+    if VERIFY_TOKEN in WEAK_TOKENS or not same_secret(request.values.get("key", ""), VERIFY_TOKEN):
         abort(403)
-    ok, total = send_checkin_to_all()
-    return f"Рассылка отправлена: {ok} из {total}"
+    if _broadcast_lock.locked():
+        return "Рассылка уже идёт"
+    # В фоне: при многих учениках gunicorn оборвал бы запрос через 30 секунд на середине рассылки
+    run_in_background(send_checkin_to_all)
+    return f"Рассылка запущена: {len(load_students())} учеников. Итог — в логах."
 
 
 PRIVACY_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -436,6 +473,13 @@ else:
     log.info("Расписание: %s в %02d:%02d (%s)", SEND_DAYS, SEND_HOUR, SEND_MINUTE, TIMEZONE)
 scheduler.start()
 log.info("Режим ответов: %s%s", REPLY_MODE, f" ({AI_MODEL})" if REPLY_MODE == "ai" and AI_ENABLED else "")
+if not APP_SECRET:
+    log.warning("⚠️ APP_SECRET не задан: бот не может проверить, что сообщения прислала Meta. "
+                "Любой, кто знает адрес бота, может от имени учителя запустить рассылку. "
+                "Задайте APP_SECRET (Meta → ваше приложение → App settings → Basic → App secret).")
+if VERIFY_TOKEN in WEAK_TOKENS:
+    log.warning("⚠️ VERIFY_TOKEN пустой или из примера — запуск рассылки через /send отключён. "
+                "Задайте свой длинный случайный VERIFY_TOKEN.")
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
