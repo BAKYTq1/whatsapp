@@ -25,7 +25,7 @@ from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 from flask import Flask, abort, request
 
-from faq import find_answer
+from faq import RUDE_ANSWER, find_answer, is_rude
 
 load_dotenv()
 
@@ -299,6 +299,13 @@ def handle_student_message(phone: str, name: str, msg: dict):
 
     if not ai_allowed(phone):
         forward_to_teacher(name, phone, text + "\n\n(лимит ответов бота на сегодня исчерпан — ответьте сами)")
+        return
+
+    if is_rude(text):
+        # Грубость: ИИ не зовём, отвечаем спокойно и сразу сообщаем преподавателю
+        log.info("Грубое сообщение от %s", name)
+        send_text(phone, RUDE_ANSWER)
+        forward_to_teacher(name, phone, f"{text}\n\n⚠️ Ученик грубит или ругается. Бот попросил писать вежливо.")
         return
 
     answer, source, need_teacher = None, "", False
