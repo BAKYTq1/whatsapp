@@ -1,3 +1,4 @@
 .env
 students.csv
 __pycache__/
+blocked.txt

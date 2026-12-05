@@ -170,7 +170,7 @@ RULES = [
                   "```const user = { name: \"Айбек\", age: 18 };\nconsole.log(user.name); // Айбек```",
     },
     {
-        "words": ["dom", "queryselector", "getelementbyid", "addeventlistener", "click", "клик"],
+        "words": ["dom", "queryselector", "getelementbyid", "addeventlistener", "click", "onclick", "клик"],
         "answer": "Баскычты басканда бир нерсе кылуу:\n"
                   "```const btn = document.querySelector(\"#btn\");\nbtn.addEventListener(\"click\", () => {\n"
                   "  alert(\"Басылды!\");\n});```",
@@ -502,6 +502,29 @@ RULES = [
                   "```node -v          # текшерүү\nnpm install       # долбоордун пакеттерин орнотуу\nnpm run dev       # иштетүү```",
     },
 
+    # ---------- Redux ----------
+    {
+        "words": ["redux", "редакс", "редукс", "toolkit", "createslice", "configurestore", "useselector",
+                  "usedispatch", "dispatch", "reducer", "редюсер", "slice", "store"],
+        "answer": "*Redux* — бүт колдонмонун жалпы абалын (state) бир жерде сактоо үчүн. Redux Toolkit менен:\n"
+                  "```// counterSlice.js\nconst counterSlice = createSlice({\n  name: 'counter',\n  initialState: { value: 0 },\n"
+                  "  reducers: { plus: (state) => { state.value += 1 } }\n})\nexport const { plus } = counterSlice.actions\n\n"
+                  "// store.js\nexport const store = configureStore({ reducer: { counter: counterSlice.reducer } })\n\n"
+                  "// компонентте\nconst value = useSelector((s) => s.counter.value)\nconst dispatch = useDispatch()\n"
+                  "<button onClick={() => dispatch(plus())}>{value}</button>```\n"
+                  "*store* — сактагыч, *slice* — бир бөлүгү, *reducer* — абалды өзгөрткөн функция, "
+                  "*dispatch* — аракетти жөнөтүү, *useSelector* — абалды окуу. App'ти `<Provider store={store}>` менен ороо керек.",
+    },
+
+    # ---------- Bootstrap / Tailwind ----------
+    {
+        "words": ["bootstrap", "бутстрап", "tailwind", "тейлвинд", "тailwind"],
+        "answer": "*Bootstrap* жана *Tailwind* — даяр CSS китепканалары, стилди тезирээк жазуу үчүн.\n"
+                  "• Bootstrap — даяр компоненттер: `<button class=\"btn btn-primary\">`\n"
+                  "• Tailwind — кичинекей класстар: `<button class=\"bg-blue-500 text-white px-4 py-2 rounded\">`\n"
+                  "Vite + React'ке Tailwind кошуу: tailwindcss.com → Get started → Vite.",
+    },
+
     # ---------- Frontend / Backend ----------
     {
         "words": ["frontend", "front end", "front-end", "фронтенд", "фронт энд", "фронтэнд",
@@ -644,6 +667,63 @@ def _keyword_pattern(word: str):
 _RULE_PATTERNS = [(rule, [_keyword_pattern(w) for w in rule["words"]]) for rule in RULES]
 
 
+# ---------- Опечатки: «smpt» → «smtp», «fucntion» → «function» ----------
+# Только для латинских терминов (smtp, function, flexbox): в кыргызском и русском окончания
+# слишком похожи на опечатки («тема»/«тега», «баары»/«баасы»), там бот не угадывает.
+# Если ни одно правило не подошло, бот ищет слово из RULES, которое отличается от слова ученика
+# на 1 букву (для слов от 7 букв — на 2). Перестановка двух соседних букв считается за 1.
+TYPO_MIN_LEN = 4     # короче — не угадываем: «css»/«cs», «git»/«get» слишком легко перепутать
+# Обычные английские слова и слова из кода — это не опечатки («from» ≠ «form», «with» ≠ «width»)
+NO_TYPO = {"from", "with", "this", "that", "then", "than", "them", "they", "what", "when",
+           "where", "which", "else", "true", "null", "void", "list", "item", "data", "text",
+           "type", "name", "file", "line", "time", "form", "from", "forms", "fonts", "page",
+           "word", "work", "have", "here", "there", "some", "come", "home", "code", "node",
+           "mode", "more", "many", "make", "take", "like", "link", "pink", "size", "side"}
+
+
+def _typo_distance(a: str, b: str) -> int:
+    """Сколько правок (вставка, удаление, замена, перестановка соседних) из a делают b."""
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+def _typo_limit(word: str) -> int:
+    return 2 if len(word) >= 7 else 1
+
+
+_TYPO_WORDS = [
+    (rule, _norm(w))
+    for rule in RULES if not rule.get("low")          # приветствия и «ок» не угадываем
+    for w in rule["words"]
+    if " " not in w and len(w) >= TYPO_MIN_LEN and re.fullmatch(r"[a-z]+", _norm(w))
+]
+
+
+def _guess_typo(text: str):
+    """(правило, что написал ученик, что он имел в виду) или None."""
+    best = None
+    for typed in set(re.findall(r"[a-z]+", text)):
+        if len(typed) < TYPO_MIN_LEN or typed in NO_TYPO:
+            continue
+        for rule, word in _TYPO_WORDS:
+            # первая буква почти всегда верная, а разница в 2+ буквы — это уже другое слово
+            if (word == typed or word[0] != typed[0] or abs(len(word) - len(typed)) > 1
+                    or typed == word + "s"):                 # «fonts» — просто множественное число
+                continue
+            d = _typo_distance(typed, word)
+            if d <= _typo_limit(word) and (best is None or d < best[0]):
+                best = (d, rule, typed, word)
+    return best[1:] if best else None
+
+
 def is_teacher_question(text: str) -> bool:
     """Оплата, расписание, пропуски и т.п. (правила с "teacher": True) — отвечает только учитель."""
     t = _norm(text)
@@ -657,7 +737,9 @@ def find_answer(text: str):
     t = _norm(text)
     best, best_score = None, 0
     for rule, patterns in _RULE_PATTERNS:
-        score = sum(1 for p in patterns if p.search(t))
+        hits = [p for p in patterns if p.search(t)]
+        # при равенстве побеждает более длинное совпадение: «useSelector» — Redux, а не CSS «selector»
+        score = len(hits) + (max(len(p.pattern) for p in hits) / 1000 if hits else 0)
         # настоящая тема всегда важнее приветствия: «Салам, flex кантип?» → ответ про flex
         if score and not rule.get("low"):
             score += 50 if rule.get("general") else 100
@@ -666,6 +748,11 @@ def find_answer(text: str):
         if score > best_score:
             best, best_score = rule, score
     if best is None:
+        guess = _guess_typo(t)
+        if guess:
+            rule, typed, meant = guess
+            prefix = f"Балким «{meant}» дегениңиз? (Возможно, вы имели в виду «{meant}».) 🙂\n\n"
+            return prefix + rule["answer"], bool(rule.get("teacher"))
         if len(re.findall(r"\w+", t)) <= 1:
             return UNCLEAR_ANSWER, False
         return DEFAULT_ANSWER, True

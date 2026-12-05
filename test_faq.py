@@ -215,3 +215,35 @@ class LogFromWhatsappTest(unittest.TestCase):
     def test_complaint_with_real_question_answers_the_question(self):
         answer, _ = faq.find_answer("жооп бербей жатасын, flex кантип иштейт?")
         self.assertIn("Flexbox", answer)
+
+
+class TypoTest(unittest.TestCase):
+    """«smpt» → «Балким «smtp» дегениңиз?» и ответ про SMTP."""
+
+    def test_typo_in_tech_word_is_guessed(self):
+        for typed, meant, topic in [("Что такое smpt", "smtp", "SMTP"),
+                                    ("fucntion кантип жазылат", "function", ""),
+                                    ("javasript деген эмне", "javascript", ""),
+                                    ("guthub", "github", "")]:
+            answer, _ = faq.find_answer(typed)
+            self.assertIn(f"«{meant}»", answer, typed)
+            self.assertIn(topic, answer, typed)
+
+    def test_correct_word_has_no_guess(self):
+        answer, _ = faq.find_answer("Что такое smtp")
+        self.assertNotIn("Балким", answer)
+
+    def test_ordinary_words_are_not_typos(self):
+        for text in ["когда", "тема", "баары", "import from react", "with", "fonts"]:
+            self.assertNotIn("Балким", faq.find_answer(text)[0], text)
+
+    def test_typos_in_other_topics(self):
+        for typed, topic in [("bootstarp", "Bootstrap"), ("onclik", "onclick"), ("promse", "promise"),
+                             ("margn", "margin"), ("gtihub", "github")]:
+            answer, _ = faq.find_answer(typed)
+            self.assertIn("Балким", answer, typed)
+            self.assertIn(topic.lower(), answer.lower(), typed)
+
+    def test_redux_topic(self):
+        for text in ["redux toolkit", "что такое редакс", "useSelector кантип"]:
+            self.assertIn("Redux", faq.find_answer(text)[0], text)

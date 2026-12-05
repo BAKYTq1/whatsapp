@@ -373,3 +373,73 @@ class BlockedPhoneTest(BotTestCase):
         self.assertEqual(len(to_blocked), 1)
         self.assertEqual(to_blocked[0]["text"]["body"], bot.BLOCKED_REPLY)
         self.assertEqual([p for p in self.sent if p["to"] == TEACHER], [])
+
+
+class TeacherCommandsTest(BotTestCase):
+    """Учитель отвечает ученику через бота и блокирует номера командами."""
+
+    def setUp(self):
+        super().setUp()
+        self._n = 0
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(suffix=".txt", delete=False)
+        tmp.close()
+        for p in [mock.patch.object(bot, "BLOCKED_FILE", tmp.name),
+                  mock.patch.object(bot, "BLOCKED_PHONES", set()),
+                  mock.patch.dict(bot._blocked_replied, clear=True),
+                  mock.patch.dict(bot._forwarded, clear=True),
+                  mock.patch.dict(bot._last_from, clear=True),
+                  mock.patch.object(bot, "COPY_MODE", "needed")]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(os.remove, tmp.name)
+
+    def _fake_post(self, payload: dict) -> dict:
+        self._n += 1
+        self.sent.append(payload)
+        return {"messaging_product": "whatsapp", "messages": [{"id": f"wamid.out-{self._n}"}]}
+
+    def teacher_says(self, text: str, msg_id: str, reply_to: str = None):
+        body = webhook_body(TEACHER, text, msg_id)
+        if reply_to:
+            body["entry"][0]["changes"][0]["value"]["messages"][0]["context"] = {"id": reply_to}
+        self.post_webhook(body)
+
+    def to(self, phone: str) -> list:
+        return [p["text"]["body"] for p in self.sent if p["to"] == phone and p["type"] == "text"]
+
+    def test_swipe_reply_goes_to_student(self):
+        self.post_webhook(webhook_body(AIBEK, "Оплата качан?", "wamid.q1"))   # ❗ → учителю
+        forwarded_id = next(f"wamid.out-{i + 1}" for i, p in enumerate(self.sent) if p["to"] == TEACHER)
+        self.teacher_says("Оплата 5-числосуна чейин", "wamid.t1", reply_to=forwarded_id)
+        self.assertIn("Оплата 5-числосуна чейин", self.to(AIBEK)[-1])
+        self.assertIn("✅", self.to(TEACHER)[-1])
+
+    def test_reply_command_by_phone(self):
+        self.post_webhook(webhook_body(AIBEK, "flex кантип?", "wamid.q2"))
+        self.teacher_says(f"/ответ +{AIBEK} Жакшы суроо!", "wamid.t2")
+        self.assertIn("Жакшы суроо!", self.to(AIBEK)[-1])
+
+    def test_reply_after_24_hours_is_not_sent(self):
+        self.post_webhook(webhook_body(AIBEK, "flex кантип?", "wamid.q3"))
+        bot._last_from[AIBEK] -= 25 * 3600
+        before = len(self.to(AIBEK))
+        self.teacher_says(f"/ответ {AIBEK} салам", "wamid.t3")
+        self.assertEqual(len(self.to(AIBEK)), before)
+        self.assertIn("24", self.to(TEACHER)[-1])
+
+    def test_block_and_unblock_commands(self):
+        self.teacher_says(f"/блок {NURAI}", "wamid.t4")
+        self.assertIn(NURAI, bot.BLOCKED_PHONES)
+        self.post_webhook(webhook_body(NURAI, "Оплата качан?", "wamid.q4"))
+        self.assertFalse(any("Оплата" in t for t in self.to(TEACHER)))
+        with open(bot.BLOCKED_FILE, encoding="utf-8") as f:
+            self.assertIn(NURAI, f.read())
+        self.teacher_says(f"/разблок {NURAI}", "wamid.t5")
+        self.assertNotIn(NURAI, bot.BLOCKED_PHONES)
+        self.post_webhook(webhook_body(NURAI, "Оплата качан?", "wamid.q5"))
+        self.assertTrue(any("Оплата" in t for t in self.to(TEACHER)))
+
+    def test_unknown_command_shows_help(self):
+        self.teacher_says("/что-то", "wamid.t6")
+        self.assertIn("/ответ", self.to(TEACHER)[-1])

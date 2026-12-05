@@ -75,6 +75,28 @@ BLOCKED_PHONES = {
     re.sub(r"\D", "", p) for p in os.environ.get("BLOCKED_PHONES", "996505577656").split(",") if p.strip()
 }
 BLOCKED_REPLY = os.environ.get("BLOCKED_REPLY", "Иди нахуй.").strip()
+# Номера, заблокированные командой /блок, хранятся в этом файле.
+# ⚠️ На бесплатном Render диск очищается при перезапуске — постоянные номера пишите в BLOCKED_PHONES.
+BLOCKED_FILE = os.environ.get("BLOCKED_FILE", "blocked.txt")
+
+
+def _load_blocked_file() -> set:
+    try:
+        with open(BLOCKED_FILE, encoding="utf-8") as f:
+            return {re.sub(r"\D", "", line) for line in f if re.sub(r"\D", "", line)}
+    except OSError:
+        return set()
+
+
+BLOCKED_PHONES |= _load_blocked_file()
+
+
+def save_blocked():
+    try:
+        with open(BLOCKED_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join(sorted(BLOCKED_PHONES)) + "\n")
+    except OSError as e:
+        log.error("Не удалось сохранить %s: %s", BLOCKED_FILE, e)
 AI_MODEL = os.environ.get("AI_MODEL") or ("gemini-flash-latest" if GEMINI_API_KEY else "claude-haiku-5-5")
 AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "20"))   # ответов ИИ на ученика в день
 COURSE_INFO = os.environ.get(
@@ -199,14 +221,113 @@ def send_checkin_to_all():
         _broadcast_lock.release()
 
 
+# ---------- Команды учителя ----------
+TEACHER_HELP = (
+    "Команды бота:\n"
+    "• Ответить ученику: свайпните пересланное сообщение «📩 …» (Ответить) и напишите текст.\n"
+    "• /ответ 996505123456 текст — ответить по номеру.\n"
+    "• /блок 996505123456 — заблокировать номер.\n"
+    "• /разблок 996505123456 — разблокировать.\n"
+    "• /блоклист — кто заблокирован.\n"
+    "• /рассылка — отправить рассылку сейчас.\n"
+    "Ученику можно написать бесплатно, если он сам писал боту за последние 24 часа."
+)
+_forwarded = OrderedDict()   # {id сообщения, пересланного учителю: телефон ученика} — для ответа свайпом
+_last_from = {}              # {телефон ученика: когда он последний раз писал} — окно 24 часа WhatsApp
+WINDOW_24H = 24 * 3600
+
+
+def _remember_forward(result: dict, phone: str):
+    msg_id = ((result or {}).get("messages") or [{}])[0].get("id")
+    if not msg_id:
+        return
+    with _lock:
+        _forwarded[msg_id] = phone
+        while len(_forwarded) > 2000:
+            _forwarded.popitem(last=False)
+
+
+def reply_to_student(phone: str, text: str):
+    """Ответ учителя ученику через бота. Пишет учителю, получилось ли."""
+    phone = normalize_phone(phone)
+    text = text.strip()
+    if not phone or not text:
+        send_text(TEACHER_PHONE, "❗ Пустой ответ. Формат: /ответ 996505123456 текст")
+        return
+    last = _last_from.get(phone)
+    if last and time.time() - last > WINDOW_24H:
+        send_text(TEACHER_PHONE, f"❌ Не отправлено: +{phone} писал боту больше 24 часов назад. "
+                                 "WhatsApp разрешает писать первым только платным шаблоном — "
+                                 "ответьте ему со своего номера.")
+        return
+    try:
+        send_text(phone, f"👨‍🏫 Мугалимдин жообу:\n{text}")
+    except Exception as e:  # noqa: BLE001
+        log.error("Ответ учителя для %s не отправлен: %s", phone, e)
+        send_text(TEACHER_PHONE, f"❌ Не удалось отправить +{phone}. Возможно, он писал больше 24 часов назад.")
+        return
+    _history[phone].append({"role": "assistant", "content": f"Мугалим: {text}"})
+    send_text(TEACHER_PHONE, f"✅ Отправлено +{phone}")
+
+
+def _phone_arg(arg: str) -> str:
+    phone = normalize_phone(arg)
+    if len(phone) < 9:
+        send_text(TEACHER_PHONE, "❗ Укажите номер полностью, например: 996505123456")
+        return ""
+    return phone
+
+
 def handle_teacher_message(msg: dict):
-    text = msg["text"]["body"].strip().lower() if msg.get("type") == "text" else ""
-    if text == "/рассылка":
+    raw = msg["text"]["body"].strip() if msg.get("type") == "text" else ""
+    low = raw.lower()
+
+    # Ответ свайпом на пересланное «📩 Имя (+996...)» — отправляем ученику
+    quoted = (msg.get("context") or {}).get("id")
+    if quoted and raw and not low.startswith("/"):
+        phone = _forwarded.get(quoted)
+        if phone:
+            reply_to_student(phone, raw)
+        else:
+            send_text(TEACHER_PHONE, "❗ Не знаю, чьё это сообщение (бот перезапускался). "
+                                     "Ответьте командой: /ответ 996505123456 текст")
+        return
+
+    cmd, _, rest = raw.partition(" ")
+    cmd = cmd.lower()
+    if cmd in ("/рассылка",):
         result = send_checkin_to_all()
         if result is None:
             send_text(TEACHER_PHONE, "⏳ Рассылка уже идёт, дождитесь её окончания")
         else:
             send_text(TEACHER_PHONE, f"✅ Рассылка отправлена: {result[0]} из {result[1]}")
+    elif cmd in ("/ответ", "/otvet", "/жооп"):
+        phone_part, _, answer = rest.strip().partition(" ")
+        phone = _phone_arg(phone_part)
+        if phone:
+            reply_to_student(phone, answer)
+    elif cmd in ("/блок", "/block"):
+        phone = _phone_arg(rest)
+        if phone:
+            with _lock:
+                BLOCKED_PHONES.add(phone)
+            save_blocked()
+            send_text(TEACHER_PHONE, f"🚫 +{phone} заблокирован. Его сообщения вам больше не придут.")
+    elif cmd in ("/разблок", "/unblock"):
+        phone = _phone_arg(rest)
+        if phone:
+            with _lock:
+                BLOCKED_PHONES.discard(phone)
+                _blocked_replied.pop(phone, None)
+            save_blocked()
+            send_text(TEACHER_PHONE, f"✅ +{phone} разблокирован.")
+    elif cmd in ("/блоклист", "/blocklist"):
+        lst = "\n".join(f"• +{p}" for p in sorted(BLOCKED_PHONES)) or "никого"
+        send_text(TEACHER_PHONE, f"🚫 Заблокированы:\n{lst}")
+    elif low in ("/помощь", "/help", "/команды"):
+        send_text(TEACHER_PHONE, TEACHER_HELP)
+    elif low.startswith("/"):
+        send_text(TEACHER_PHONE, "Не знаю такой команды.\n\n" + TEACHER_HELP)
 
 
 # ---------- Пересылка ответов учителю ----------
@@ -214,13 +335,14 @@ def forward_to_teacher(name: str, phone: str, text: str):
     full = f"📩 {name} (+{phone}):\n{text}"
     try:
         # Бесплатно/дешевле, если вы писали боту за последние 24 часа
-        send_text(TEACHER_PHONE, full)
+        result = send_text(TEACHER_PHONE, full)
     except Exception:  # окно 24 часа закрыто — шлём через шаблон
-        send_template(
+        result = send_template(
             TEACHER_PHONE, TEMPLATE_FORWARD,
             [clean_for_template(f"{name} (+{phone})", 100), clean_for_template(text)],
             TEACHER_LANG,
         )
+    _remember_forward(result, phone)
 
 
 def describe_message(msg: dict) -> str:
@@ -431,6 +553,7 @@ def ask_ai(phone: str, name: str, text: str) -> str:
 
 
 def handle_student_message(phone: str, name: str, msg: dict):
+    _last_from[phone] = time.time()
     text = describe_message(msg)
     log.info("Сообщение от %s: %s", name, text)
 
