@@ -247,3 +247,17 @@ class TypoTest(unittest.TestCase):
     def test_redux_topic(self):
         for text in ["redux toolkit", "что такое редакс", "useSelector кантип"]:
             self.assertIn("Redux", faq.find_answer(text)[0], text)
+
+    def test_language_and_login_questions(self):
+        for text in ["Русский язык есть", "Орус тили барбы?", "Кантип кирсем болот", "как войти"]:
+            answer, need_teacher = faq.find_answer(text)
+            self.assertFalse(need_teacher, text)
+            self.assertNotEqual(answer, faq.DEFAULT_ANSWER, text)
+        self.assertIn("Flexbox", faq.find_answer("flex на русском объясни")[0])
+
+    def test_forwarded_bot_announcement_is_not_a_payment_question(self):
+        text = ("Салам, окуучулар! Эми бизде окуу боюнча жардамчы бот бар 🤖 Номер: +996 227 190 230. "
+                "Төлөм, жадыбал, сабак калтыруу боюнча суроолор мага жөнөтүлөт")
+        answer, need_teacher = faq.find_answer(text)
+        self.assertFalse(need_teacher)
+        self.assertIn("бул мен", answer)
