@@ -69,6 +69,12 @@ COPY_MODE = os.environ.get("COPY_MODE", "all").strip().lower()
 ANSWER_ALL = os.environ.get("ANSWER_ALL", "yes").strip().lower() in ("yes", "1", "true", "да")
 # Разбирать фото с кодом через Gemini (нужен GEMINI_API_KEY), даже если REPLY_MODE=rules
 IMAGE_AI = os.environ.get("IMAGE_AI", "yes").strip().lower() in ("yes", "1", "true", "да")
+# Чёрный список: этим номерам бот один раз в день отвечает BLOCKED_REPLY, дальше молчит,
+# и их сообщения вам НЕ пересылаются. Номера через запятую, без плюса.
+BLOCKED_PHONES = {
+    re.sub(r"\D", "", p) for p in os.environ.get("BLOCKED_PHONES", "996505577656").split(",") if p.strip()
+}
+BLOCKED_REPLY = os.environ.get("BLOCKED_REPLY", "Иди нахуй.").strip()
 AI_MODEL = os.environ.get("AI_MODEL") or ("gemini-flash-latest" if GEMINI_API_KEY else "claude-haiku-5-5")
 AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "20"))   # ответов ИИ на ученика в день
 COURSE_INFO = os.environ.get(
@@ -250,6 +256,21 @@ def already_seen(msg_id: str) -> bool:
         while len(_seen) > 2000:
             _seen.popitem(last=False)
         return False
+
+
+_blocked_replied = {}                              # {телефон: дата} — кому из чёрного списка уже ответили
+
+
+def handle_blocked(phone: str):
+    """Номер из чёрного списка: отвечаем раз в день, учителю ничего не шлём."""
+    today = time.strftime("%Y-%m-%d")
+    with _lock:
+        if _blocked_replied.get(phone) == today:
+            return
+        _blocked_replied[phone] = today
+    log.info("Сообщение от номера из чёрного списка +%s", phone)
+    if BLOCKED_REPLY:
+        send_text(phone, BLOCKED_REPLY)
 
 
 def ai_allowed(phone: str) -> bool:
@@ -517,6 +538,8 @@ def incoming():
                 phone = normalize_phone(msg.get("from", ""))
                 if phone == teacher:
                     run_in_background(handle_teacher_message, msg)
+                elif phone in BLOCKED_PHONES:
+                    run_in_background(handle_blocked, phone)
                 elif phone in students or ANSWER_ALL:
                     name = students.get(phone) or profiles.get(phone) or f"+{phone}"
                     run_in_background(handle_student_message, phone, name, msg)

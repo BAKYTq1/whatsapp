@@ -7,6 +7,7 @@
 
 import unittest
 
+import faq
 from faq import find_answer, is_rude
 
 
@@ -185,3 +186,32 @@ class TeacherQuestionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LogFromWhatsappTest(unittest.TestCase):
+    """Сообщения из реального лога, на которых бот ошибался."""
+
+    def test_insults_are_rude(self):
+        for text in ["Бакыт гей ?", "ты лох", "suka", "pidor", "иди нахуй"]:
+            self.assertTrue(faq.is_rude(text), text)
+
+    def test_gaming_words_are_not_rude(self):
+        for text in ["геймер", "гейминг сайт", "game over", "блох"]:
+            self.assertFalse(faq.is_rude(text), text)
+
+    def test_real_questions_get_real_answers(self):
+        answer, need_teacher = faq.find_answer("Что такое smtp")
+        self.assertIn("SMTP", answer)
+        self.assertFalse(need_teacher)
+        answer, need_teacher = faq.find_answer("Что такое front end ?")
+        self.assertIn("Frontend", answer)
+        self.assertFalse(need_teacher)
+
+    def test_trolling_and_complaints_do_not_call_teacher(self):
+        for text in ["Как удалить тебя из ватсап", "Как утопить воду", "Жаояп",
+                     "Сен менин берген суроомо жооп бербей жатасын"]:
+            self.assertFalse(faq.find_answer(text)[1], text)
+
+    def test_complaint_with_real_question_answers_the_question(self):
+        answer, _ = faq.find_answer("жооп бербей жатасын, flex кантип иштейт?")
+        self.assertIn("Flexbox", answer)

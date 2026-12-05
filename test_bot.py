@@ -358,3 +358,18 @@ class GeminiRetryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BlockedPhoneTest(BotTestCase):
+    """Номер из чёрного списка: один ответ в день, учителю ничего не приходит."""
+
+    BLOCKED = "996505577656"
+
+    def test_blocked_number_gets_one_reply_per_day_and_teacher_gets_nothing(self):
+        with mock.patch.dict(bot._blocked_replied, clear=True):
+            for n, text in enumerate(["Что такое smtp", "Бакыт гей ?", "Как утопить воду"]):
+                self.post_webhook(webhook_body(self.BLOCKED, text, f"wamid.blocked-{n}"))
+        to_blocked = [p for p in self.sent if p["to"] == self.BLOCKED]
+        self.assertEqual(len(to_blocked), 1)
+        self.assertEqual(to_blocked[0]["text"]["body"], bot.BLOCKED_REPLY)
+        self.assertEqual([p for p in self.sent if p["to"] == TEACHER], [])
