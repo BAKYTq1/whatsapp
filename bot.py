@@ -5,12 +5,14 @@ WhatsApp-бот для учеников.
   1. По расписанию (по умолчанию Пн/Ср/Пт в 19:00) пишет каждому ученику
      из students.csv: «Привет, <имя>! Как идёт учёба? ...»
   2. Когда ученик отвечает — пересылает ответ учителю в WhatsApp.
-  3. Если задан GEMINI_API_KEY (бесплатно) или ANTHROPIC_API_KEY — сам отвечает
-     ученикам на вопросы по курсу и присылает учителю копию вопроса и ответа.
+  3. Сам отвечает ученикам на вопросы по курсу (правила из faq.py или ИИ)
+     и присылает учителю копию — все или только те, где нужен его ответ (COPY_MODE).
+  4. Если задан GEMINI_API_KEY — разбирает фото/скриншоты с кодом и объясняет ошибку.
 
 Работает через официальный WhatsApp Cloud API (Meta).
 """
 
+import base64
 import csv
 import hashlib
 import hmac
@@ -58,6 +60,15 @@ AI_ENABLED = bool(GEMINI_API_KEY or ANTHROPIC_API_KEY)
 # Режим ответов ученикам: "rules" — только if/else из faq.py, "ai" — ИИ (а если он сломался — if/else),
 # "off" — бот не отвечает, только пересылает вам. По умолчанию: ai, если есть ключ, иначе rules.
 REPLY_MODE = (os.environ.get("REPLY_MODE") or ("ai" if AI_ENABLED else "rules")).strip().lower()
+# Какие копии присылать вам: "all" — все вопросы и ответы бота,
+# "needed" — только то, на что бот не смог ответить, грубость и вопросы про оплату/расписание
+# (экономит бесплатный лимит WhatsApp — 1000 сервисных сообщений в месяц).
+COPY_MODE = os.environ.get("COPY_MODE", "all").strip().lower()
+# "yes" — бот отвечает всем, кто ему пишет (имя берётся из профиля WhatsApp);
+# "no" — только тем, кто есть в STUDENTS, остальных пересылает вам.
+ANSWER_ALL = os.environ.get("ANSWER_ALL", "yes").strip().lower() in ("yes", "1", "true", "да")
+# Разбирать фото с кодом через Gemini (нужен GEMINI_API_KEY), даже если REPLY_MODE=rules
+IMAGE_AI = os.environ.get("IMAGE_AI", "yes").strip().lower() in ("yes", "1", "true", "да")
 AI_MODEL = os.environ.get("AI_MODEL") or ("gemini-flash-latest" if GEMINI_API_KEY else "claude-haiku-5-5")
 AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "20"))   # ответов ИИ на ученика в день
 COURSE_INFO = os.environ.get(
@@ -217,7 +228,7 @@ def describe_message(msg: dict) -> str:
         return (inter.get("button_reply") or inter.get("list_reply") or {}).get("title", "")
     return {
         "audio": "🎤 голосовое сообщение",
-        "image": "🖼 фото",
+        "image": ("🖼 фото " + (msg.get("image") or {}).get("caption", "")).strip(),
         "video": "🎬 видео",
         "document": "📄 файл",
         "sticker": "стикер",
@@ -270,25 +281,114 @@ def _claude(messages: list) -> str:
     return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
 
 
+def _gemini_call(contents: list, system: str) -> str:
+    """Запрос к Gemini. При перегрузке (429/5xx) ждёт и пробует ещё раз, потом — лёгкую модель."""
+    models = [AI_MODEL, AI_MODEL]
+    if "lite" not in AI_MODEL:
+        models.append("gemini-flash-lite-latest")
+    last = None
+    for model in models:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": GEMINI_API_KEY, "content-type": "application/json"},
+            json={
+                "system_instruction": {"parts": [{"text": system}]},
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": 2048},
+            },
+            timeout=90,
+        )
+        data = r.json()
+        if r.status_code == 200:
+            parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts", [])
+            return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        last = data
+        if r.status_code not in (429, 500, 502, 503, 504):
+            break
+        time.sleep(3)
+    raise RuntimeError(last)
+
+
 def _gemini(messages: list) -> str:
-    r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_API_KEY, "content-type": "application/json"},
-        json={
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [
-                {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
-                for m in messages
-            ],
-            "generationConfig": {"maxOutputTokens": 2048},
-        },
-        timeout=60,
+    return _gemini_call(
+        [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
+         for m in messages],
+        SYSTEM_PROMPT,
     )
-    data = r.json()
-    if r.status_code != 200:
-        raise RuntimeError(data)
-    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts", [])
-    return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+
+
+# ---------- Фото с ошибкой в коде ----------
+IMAGE_PROMPT = SYSTEM_PROMPT + """
+
+Ученик прислал фото или скриншот — обычно это код с ошибкой или задание.
+- Прочитай код на картинке. Найди ошибку, коротко объясни, в чём она и как исправить, и покажи маленький пример исправленного кода.
+- Если на фото текст ошибки из консоли — объясни простыми словами, что он значит.
+- Если картинка размытая или кода не видно — попроси прислать скриншот почётче или скопировать код текстом.
+- Если на картинке не учёба — вежливо скажи, что помогаешь только по курсу."""
+
+
+def download_media(media_id: str):
+    """Скачивает фото из WhatsApp: возвращает (байты, mime_type)."""
+    meta = requests.get(f"https://graph.facebook.com/v23.0/{media_id}",
+                        headers={"Authorization": f"Bearer {TOKEN}"}, timeout=30).json()
+    if "url" not in meta:
+        raise RuntimeError(meta)
+    r = requests.get(meta["url"], headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60)
+    r.raise_for_status()
+    return r.content, meta.get("mime_type", "image/jpeg")
+
+
+def send_image(to: str, image: bytes, mime: str, caption: str = ""):
+    """Загружает картинку в WhatsApp и отправляет её (чтобы преподаватель увидел фото ученика)."""
+    up = requests.post(
+        f"https://graph.facebook.com/v23.0/{PHONE_NUMBER_ID}/media",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        data={"messaging_product": "whatsapp", "type": mime},
+        files={"file": ("photo", image, mime)},
+        timeout=60,
+    ).json()
+    if "id" not in up:
+        raise RuntimeError(up)
+    return _post({"to": to, "type": "image", "image": {"id": up["id"], "caption": caption[:1000]}})
+
+
+def ask_ai_image(name: str, image: bytes, mime: str, caption: str) -> str:
+    question = caption.strip() or "Мына код. Катасы кайда? (Вот код. Где ошибка?)"
+    return _gemini_call(
+        [{"role": "user", "parts": [
+            {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode()}},
+            {"text": f"{name}: {question}"},
+        ]}],
+        IMAGE_PROMPT,
+    )[:3500]
+
+
+def handle_image(phone: str, name: str, msg: dict):
+    caption = (msg.get("image") or {}).get("caption", "")
+    if not ai_allowed(phone):
+        send_text(phone, "Бүгүнкү сүрөт текшерүү лимити бүттү 🙏 Мугалимге жөнөттүм, ал жооп берет.")
+        forward_to_teacher(name, phone, f"🖼 фото {caption}\n\n❗ Лимит ИИ на сегодня исчерпан — ответьте сами")
+        return
+    send_text(phone, "Сүрөттү алдым, карап жатам… 🔍")
+    image = mime = None
+    try:
+        image, mime = download_media(msg["image"]["id"])
+        answer = ask_ai_image(name, image, mime, caption)
+        if not answer:
+            raise RuntimeError("пустой ответ ИИ")
+        send_text(phone, answer)
+        if COPY_MODE != "needed":
+            forward_to_teacher(name, phone, f"🖼 фото {caption}\n\n🤖 ИИ ответил по фото:\n{answer}")
+    except Exception as e:  # noqa: BLE001
+        log.error("Не удалось разобрать фото от %s: %s", name, e)
+        send_text(phone, "Кечириңиз, азыр сүрөттү окуй албай жатам 🙏 Кодду текст менен көчүрүп жибериңиз "
+                         "же күтө туруңуз — мугалимге жөнөттүм.")
+        forward_to_teacher(name, phone, f"🖼 фото {caption}\n\n❗ Бот не смог разобрать фото — ответьте сами")
+        if image:
+            try:
+                send_image(TEACHER_PHONE, image, mime, f"Фото от {name} (+{phone})")
+            except Exception as e2:  # noqa: BLE001
+                log.error("Не удалось переслать фото преподавателю: %s", e2)
 
 
 def ask_ai(phone: str, name: str, text: str) -> str:
@@ -317,9 +417,18 @@ def handle_student_message(phone: str, name: str, msg: dict):
         forward_to_teacher(name, phone, text)
         return
 
+    if msg.get("type") == "image" and GEMINI_API_KEY and IMAGE_AI:
+        handle_image(phone, name, msg)
+        return
+
     if msg.get("type") != "text":
-        send_text(phone, "Азырынча текст гана окуй алам 🙏 Суроону жазып жибериңизчи.\n"
-                         "(Пока я понимаю только текст — напишите вопрос, пожалуйста.)")
+        if GEMINI_API_KEY and IMAGE_AI:
+            hint = ("Азырынча текст же скриншот гана окуй алам 🙏 Суроону жазыңыз же коддун сүрөтүн жибериңиз.\n"
+                    "(Я понимаю текст и скриншоты — напишите вопрос или пришлите фото кода.)")
+        else:
+            hint = ("Азырынча текст гана окуй алам 🙏 Суроону жазып жибериңизчи.\n"
+                    "(Пока я понимаю только текст — напишите вопрос, пожалуйста.)")
+        send_text(phone, hint)
         forward_to_teacher(name, phone, text)
         return
 
@@ -347,6 +456,8 @@ def handle_student_message(phone: str, name: str, msg: dict):
         source = "📋 Бот ответил по шаблону" + source
 
     send_text(phone, answer)
+    if COPY_MODE == "needed" and not need_teacher:
+        return   # бот справился сам — копию не шлём, бережём бесплатный лимит
     note = "\n\n❗ Нужен ваш ответ" if need_teacher else ""
     forward_to_teacher(name, phone, f"{text}\n\n{source}:\n{answer}{note}")
 
@@ -394,14 +505,21 @@ def incoming():
     teacher = normalize_phone(TEACHER_PHONE)
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
-            for msg in change.get("value", {}).get("messages", []):
+            value = change.get("value", {})
+            # Имя из профиля WhatsApp — для учеников, которых нет в STUDENTS
+            profiles = {
+                normalize_phone(c.get("wa_id", "")): (c.get("profile") or {}).get("name", "").strip()
+                for c in value.get("contacts", [])
+            }
+            for msg in value.get("messages", []):
                 if already_seen(msg.get("id", "")):
                     continue   # WhatsApp прислал это сообщение повторно
                 phone = normalize_phone(msg.get("from", ""))
                 if phone == teacher:
                     run_in_background(handle_teacher_message, msg)
-                elif phone in students:
-                    run_in_background(handle_student_message, phone, students[phone], msg)
+                elif phone in students or ANSWER_ALL:
+                    name = students.get(phone) or profiles.get(phone) or f"+{phone}"
+                    run_in_background(handle_student_message, phone, name, msg)
                 else:
                     # Незнакомым номерам ИИ не отвечает — только пересылаем вам
                     run_in_background(forward_to_teacher, "Неизвестный номер", phone, describe_message(msg))
@@ -476,6 +594,9 @@ else:
     )
     log.info("Расписание: %s в %02d:%02d (%s)", SEND_DAYS, SEND_HOUR, SEND_MINUTE, TIMEZONE)
 scheduler.start()
+log.info("Копии преподавателю: %s", "только нужные" if COPY_MODE == "needed" else "все")
+log.info("Отвечать: %s", "всем, кто пишет" if ANSWER_ALL else "только ученикам из STUDENTS")
+log.info("Фото с кодом: %s", "разбирает Gemini" if GEMINI_API_KEY and IMAGE_AI else "выключено")
 log.info("Режим ответов: %s%s", REPLY_MODE, f" ({AI_MODEL})" if REPLY_MODE == "ai" and AI_ENABLED else "")
 if not APP_SECRET:
     log.warning("⚠️ APP_SECRET не задан: бот не может проверить, что сообщения прислала Meta. "

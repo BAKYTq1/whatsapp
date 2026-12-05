@@ -236,5 +236,125 @@ class AiRepliesTest(BotTestCase):
         self.assertEqual(len(self.replies_to_student()), 2)
 
 
+class ManyStudentsTest(BotTestCase):
+    """Режим для большой группы: бот отвечает всем, копии учителю — только по делу."""
+
+    STRANGER = "996777123456"
+
+    def _stranger_body(self, text: str, msg_id: str) -> dict:
+        body = webhook_body(self.STRANGER, text, msg_id)
+        body["entry"][0]["changes"][0]["value"]["contacts"][0]["profile"]["name"] = "Эрлан"
+        return body
+
+    def test_answers_student_not_in_list_by_profile_name(self):
+        with mock.patch.object(bot, "ANSWER_ALL", True):
+            self.post_webhook(self._stranger_body("flex кантип?", "wamid.stranger-1"))
+        to_student = [p for p in self.sent if p["to"] == self.STRANGER]
+        self.assertEqual(len(to_student), 1)
+        self.assertIn("Flexbox", to_student[0]["text"]["body"])
+        to_teacher = [p["text"]["body"] for p in self.sent if p["to"] == TEACHER]
+        self.assertIn("Эрлан", to_teacher[0])
+
+    def test_answer_all_off_only_forwards_strangers(self):
+        with mock.patch.object(bot, "ANSWER_ALL", False):
+            self.post_webhook(self._stranger_body("flex кантип?", "wamid.stranger-2"))
+        self.assertEqual([p for p in self.sent if p["to"] == self.STRANGER], [])
+        self.assertEqual(len([p for p in self.sent if p["to"] == TEACHER]), 1)
+
+    def test_copy_mode_needed_skips_answered_questions(self):
+        with mock.patch.object(bot, "COPY_MODE", "needed"):
+            self.post_webhook(webhook_body(AIBEK, "flex кантип?", "wamid.copy-1"))
+            self.post_webhook(webhook_body(AIBEK, "Оплата качан?", "wamid.copy-2"))
+            self.post_webhook(webhook_body(AIBEK, "ты дебил", "wamid.copy-3"))
+        to_teacher = [p["text"]["body"] for p in self.sent if p["to"] == TEACHER]
+        self.assertEqual(len(to_teacher), 2, to_teacher)          # оплата и грубость — да, flex — нет
+        self.assertTrue(any("❗" in t for t in to_teacher))
+        self.assertTrue(any("⚠️" in t for t in to_teacher))
+        self.assertEqual(len([p for p in self.sent if p["to"] == AIBEK]), 3)
+
+
+class PhotoTest(BotTestCase):
+    """Фото с кодом: Gemini и скачивание из WhatsApp подменены, остальное настоящее."""
+
+    def setUp(self):
+        super().setUp()
+        self.gemini_ok = True
+        patches = [
+            mock.patch.object(bot, "GEMINI_API_KEY", "test-key"),
+            mock.patch.object(bot, "IMAGE_AI", True),
+            mock.patch.object(bot, "download_media", return_value=(b"\x89PNG", "image/png")),
+            mock.patch.object(bot, "ask_ai_image", side_effect=self._fake_vision),
+            mock.patch.object(bot, "send_image", side_effect=self._fake_send_image),
+            mock.patch.dict(bot._daily, clear=True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.images_to_teacher = 0
+
+    def _fake_vision(self, name, image, mime, caption):
+        if not self.gemini_ok:
+            raise RuntimeError({"error": {"code": 503}})
+        return "3-сапта `;` жок."
+
+    def _fake_send_image(self, to, image, mime, caption=""):
+        self.images_to_teacher += 1
+
+    def _photo_body(self, msg_id: str, caption: str = "бул эмне ката?") -> dict:
+        body = webhook_body(AIBEK, "", msg_id)
+        msg = body["entry"][0]["changes"][0]["value"]["messages"][0]
+        msg.pop("text")
+        msg["type"] = "image"
+        msg["image"] = {"id": "media-1", "mime_type": "image/png", "caption": caption}
+        return body
+
+    def test_photo_with_code_gets_explanation(self):
+        self.post_webhook(self._photo_body("wamid.photo-1"))
+        replies = [p["text"]["body"] for p in self.sent if p["to"] == AIBEK]
+        self.assertEqual(len(replies), 2)              # «смотрю…» и ответ
+        self.assertIn("`;` жок", replies[1])
+        self.assertEqual(self.images_to_teacher, 0)
+
+    def test_when_gemini_fails_teacher_gets_the_photo(self):
+        self.gemini_ok = False
+        self.post_webhook(self._photo_body("wamid.photo-2"))
+        to_teacher = [p["text"]["body"] for p in self.sent if p["to"] == TEACHER]
+        self.assertTrue(any("❗" in t for t in to_teacher))
+        self.assertEqual(self.images_to_teacher, 1)
+
+    def test_without_gemini_key_photo_goes_to_teacher(self):
+        with mock.patch.object(bot, "GEMINI_API_KEY", ""):
+            self.post_webhook(self._photo_body("wamid.photo-3"))
+        replies = [p["text"]["body"] for p in self.sent if p["to"] == AIBEK]
+        self.assertIn("текст гана", replies[0])
+        self.assertEqual(len([p for p in self.sent if p["to"] == TEACHER]), 1)
+
+
+class GeminiRetryTest(unittest.TestCase):
+    def test_busy_gemini_is_retried_then_lite_model(self):
+        calls = []
+
+        class Resp:
+            def __init__(self, code, data):
+                self.status_code, self._data = code, data
+
+            def json(self):
+                return self._data
+
+        def fake_post(url, **kw):
+            calls.append(url)
+            if len(calls) < 3:
+                return Resp(503, {"error": "busy"})
+            return Resp(200, {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+        with mock.patch.object(bot, "GEMINI_API_KEY", "k"), \
+                mock.patch.object(bot, "AI_MODEL", "gemini-flash-latest"), \
+                mock.patch.object(bot.requests, "post", side_effect=fake_post), \
+                mock.patch.object(bot.time, "sleep"):
+            self.assertEqual(bot._gemini_call([], "sys"), "ok")
+        self.assertEqual(len(calls), 3)
+        self.assertIn("gemini-flash-lite-latest", calls[2])
+
+
 if __name__ == "__main__":
     unittest.main()
