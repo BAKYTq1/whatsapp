@@ -525,6 +525,22 @@ RULES = [
                   "Vite + React'ке Tailwind кошуу: tailwindcss.com → Get started → Vite.",
     },
 
+    # ---------- «Что ты умеешь» ----------
+    {
+        "words": ["что ты умеешь", "что умеешь", "что ты можешь", "что можешь", "кто ты", "ты кто",
+                  "эмне кыла аласың", "эмне кыласың", "эмне билесиң", "сен эмне", "что делаешь", "помощь", "жардам бер",
+                  "командалар", "команды"],
+        "low": True,
+        "answer": "Мен Okurmen Academy'нин окуу жардамчысымын 🤖\n"
+                  "• HTML, CSS, JavaScript, React, Redux, Git, деплой боюнча суроолорго жооп берем\n"
+                  "• Коддун скриншотун жиберсеңиз — катасын таап, кантип оңдоону түшүндүрөм 📸\n"
+                  "• Орусча да, кыргызча да жаза бериңиз\n"
+                  "• Төлөм, жадыбал, сабак калтыруу боюнча суроолорду мугалимге жөнөтөм\n"
+                  "Мисалы: «flex кантип иштейт?», «let менен const айырмасы», «git push ката берип жатат».\n\n"
+                  "(Я помощник по учёбе: отвечаю на вопросы по HTML, CSS, JS, React, Git, разбираю скриншоты "
+                  "кода с ошибками, вопросы об оплате и расписании передаю учителю.)",
+    },
+
     # ---------- Язык общения ----------
     {
         "words": ["русский язык", "на русском", "по-русски", "по русски", "орус тили", "орусча",
@@ -580,7 +596,7 @@ RULES = [
     # ---------- Не по теме ----------
     {
         "words": ["удалить тебя", "тебя удалить", "удалить бота", "как удалить из ватсап", "заблокировать тебя",
-                  "утопить", "ты бот", "ты кто", "сен кимсиң", "сен ким", "сен бот"],
+                  "утопить", "ты бот", "сен бот"],
         "low": True,
         "answer": "Мен Okurmen Academy'нин окуу боту гана 🙂 HTML, CSS, JavaScript, React, Git боюнча "
                   "суроолорго жооп берем. Сабак боюнча суроо болсо — жазыңыз.",
@@ -695,7 +711,32 @@ def _keyword_pattern(word: str):
     return re.compile(re.escape(w))
 
 
-_RULE_PATTERNS = [(rule, [_keyword_pattern(w) for w in rule["words"]]) for rule in RULES]
+# Дополнительный словарь (faq_extra.py): синонимы к темам выше и новые темы
+from faq_extra import EXTRA_RULES, EXTRA_WORDS  # noqa: E402
+
+
+def _add_extra():
+    for key, extra in EXTRA_WORDS.items():
+        rule = next((r for r in RULES if key in r["words"]), None)
+        if rule is None:
+            raise ValueError(f"faq_extra.EXTRA_WORDS: слова «{key}» нет ни в одной теме faq.py")
+        rule["words"] += [w for w in extra if w not in rule["words"]]
+    RULES.extend(EXTRA_RULES)
+
+
+_add_extra()
+def _unique_patterns(words):
+    """«картинка» и «картинку» дают один и тот же шаблон «картинк» — считаем его один раз."""
+    seen, out = set(), []
+    for w in words:
+        p = _keyword_pattern(w)
+        if p.pattern not in seen:
+            seen.add(p.pattern)
+            out.append(p)
+    return out
+
+
+_RULE_PATTERNS = [(rule, _unique_patterns(rule["words"])) for rule in RULES]
 
 
 # ---------- Опечатки: «smpt» → «smtp», «fucntion» → «function» ----------
@@ -709,7 +750,10 @@ NO_TYPO = {"from", "with", "this", "that", "then", "than", "them", "they", "what
            "where", "which", "else", "true", "null", "void", "list", "item", "data", "text",
            "type", "name", "file", "line", "time", "form", "from", "forms", "fonts", "page",
            "word", "work", "have", "here", "there", "some", "come", "home", "code", "node",
-           "mode", "more", "many", "make", "take", "like", "link", "pink", "size", "side"}
+           "mode", "more", "many", "make", "take", "like", "link", "pink", "size", "side",
+           "close", "content", "profile", "reset", "route", "routes", "sans", "slide", "slides", "soft",
+           "white", "black", "light", "right", "left", "next", "prev", "open", "save", "user", "users",
+           "items", "price", "title", "image", "small", "large", "start", "state", "store", "count"}
 
 
 def _typo_distance(a: str, b: str) -> int:

@@ -29,6 +29,7 @@ from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 from flask import Flask, abort, request
 
+import learned
 from faq import RUDE_ANSWER, find_answer, is_rude, is_teacher_question
 
 load_dotenv()
@@ -230,25 +231,41 @@ TEACHER_HELP = (
     "• /разблок 996505123456 — разблокировать.\n"
     "• /блоклист — кто заблокирован.\n"
     "• /рассылка — отправить рассылку сейчас.\n"
+    "• Обучение: после вашего ответа бот спросит «Запомнить?» — ответьте на это сообщение «+», "
+    "и на похожие вопросы бот будет отвечать сам.\n"
+    "• /выучено — что бот выучил. /забыть 3 — удалить 3-й ответ.\n"
     "Ученику можно написать бесплатно, если он сам писал боту за последние 24 часа."
 )
 _forwarded = OrderedDict()   # {id сообщения, пересланного учителю: телефон ученика} — для ответа свайпом
+_forwarded_q = OrderedDict() # {id пересланного сообщения: вопрос ученика} — чтобы запомнить пару вопрос→ответ
+_last_question = {}          # {телефон: последний вопрос ученика} — для /ответ по номеру
+_to_learn = OrderedDict()    # {id сообщения «✅ Отправлено…»: (вопрос, ответ)} — ждут «+» от учителя
 _last_from = {}              # {телефон ученика: когда он последний раз писал} — окно 24 часа WhatsApp
 WINDOW_24H = 24 * 3600
 
 
-def _remember_forward(result: dict, phone: str):
-    msg_id = ((result or {}).get("messages") or [{}])[0].get("id")
-    if not msg_id:
+def _msg_id(result: dict) -> str:
+    return ((result or {}).get("messages") or [{}])[0].get("id") or ""
+
+
+def _remember(store: OrderedDict, key: str, value):
+    if not key:
         return
     with _lock:
-        _forwarded[msg_id] = phone
-        while len(_forwarded) > 2000:
-            _forwarded.popitem(last=False)
+        store[key] = value
+        while len(store) > 2000:
+            store.popitem(last=False)
 
 
-def reply_to_student(phone: str, text: str):
-    """Ответ учителя ученику через бота. Пишет учителю, получилось ли."""
+def _remember_forward(result: dict, phone: str, question: str = ""):
+    msg_id = _msg_id(result)
+    _remember(_forwarded, msg_id, phone)
+    if question:
+        _remember(_forwarded_q, msg_id, question)
+
+
+def reply_to_student(phone: str, text: str, question: str = ""):
+    """Ответ учителя ученику через бота. Пишет учителю, получилось ли, и предлагает запомнить ответ."""
     phone = normalize_phone(phone)
     text = text.strip()
     if not phone or not text:
@@ -267,7 +284,25 @@ def reply_to_student(phone: str, text: str):
         send_text(TEACHER_PHONE, f"❌ Не удалось отправить +{phone}. Возможно, он писал больше 24 часов назад.")
         return
     _history[phone].append({"role": "assistant", "content": f"Мугалим: {text}"})
-    send_text(TEACHER_PHONE, f"✅ Отправлено +{phone}")
+    question = question or _last_question.get(phone, "")
+    if not question:
+        send_text(TEACHER_PHONE, f"✅ Отправлено +{phone}")
+        return
+    result = send_text(TEACHER_PHONE, f"✅ Отправлено +{phone}\n\n"
+                                      f"💾 Запомнить? Если на похожий вопрос «{question[:120]}» бот должен "
+                                      "сам отвечать так же — ответьте на это сообщение «+».")
+    _remember(_to_learn, _msg_id(result), (question, text))
+
+
+def learn_from_teacher(question: str, answer: str):
+    try:
+        learned.add(question, answer)
+    except Exception as e:  # noqa: BLE001
+        log.error("Не удалось запомнить ответ: %s", e)
+        send_text(TEACHER_PHONE, "❌ Не получилось запомнить, попробуйте ещё раз.")
+        return
+    send_text(TEACHER_PHONE, f"🧠 Запомнил! На вопросы вроде «{question[:120]}» буду отвечать сам.\n"
+                             "Список: /выучено")
 
 
 def _phone_arg(arg: str) -> str:
@@ -282,12 +317,18 @@ def handle_teacher_message(msg: dict):
     raw = msg["text"]["body"].strip() if msg.get("type") == "text" else ""
     low = raw.lower()
 
-    # Ответ свайпом на пересланное «📩 Имя (+996...)» — отправляем ученику
     quoted = (msg.get("context") or {}).get("id")
+    # «+» в ответ на «✅ Отправлено… Запомнить?» — учим бота
+    if quoted and low in ("+", "да", "ооба", "запомни", "+1", "👍"):
+        pair = _to_learn.pop(quoted, None)
+        if pair:
+            learn_from_teacher(*pair)
+            return
+    # Ответ свайпом на пересланное «📩 Имя (+996...)» — отправляем ученику
     if quoted and raw and not low.startswith("/"):
         phone = _forwarded.get(quoted)
         if phone:
-            reply_to_student(phone, raw)
+            reply_to_student(phone, raw, _forwarded_q.get(quoted, ""))
         else:
             send_text(TEACHER_PHONE, "❗ Не знаю, чьё это сообщение (бот перезапускался). "
                                      "Ответьте командой: /ответ 996505123456 текст")
@@ -324,6 +365,22 @@ def handle_teacher_message(msg: dict):
     elif cmd in ("/блоклист", "/blocklist"):
         lst = "\n".join(f"• +{p}" for p in sorted(BLOCKED_PHONES)) or "никого"
         send_text(TEACHER_PHONE, f"🚫 Заблокированы:\n{lst}")
+    elif cmd in ("/выучено", "/learned"):
+        items = learned.all_items()
+        if not items:
+            send_text(TEACHER_PHONE, "🧠 Пока ничего не выучено. Ответьте ученику через бота и нажмите «+».")
+        else:
+            lines = [f"{n}. «{i['question'][:60]}» → {i['answer'][:80]}" for n, i in enumerate(items, 1)]
+            send_text(TEACHER_PHONE, "🧠 Бот выучил:\n" + "\n".join(lines)[:3800] + "\n\nУдалить: /забыть номер")
+    elif cmd in ("/забыть", "/forget"):
+        try:
+            item = learned.remove(int(rest.strip()))
+        except ValueError:
+            item = None
+        if item:
+            send_text(TEACHER_PHONE, f"🗑 Забыл: «{item['question'][:80]}»")
+        else:
+            send_text(TEACHER_PHONE, "❗ Укажите номер из списка /выучено, например: /забыть 3")
     elif low in ("/помощь", "/help", "/команды"):
         send_text(TEACHER_PHONE, TEACHER_HELP)
     elif low.startswith("/"):
@@ -331,7 +388,7 @@ def handle_teacher_message(msg: dict):
 
 
 # ---------- Пересылка ответов учителю ----------
-def forward_to_teacher(name: str, phone: str, text: str):
+def forward_to_teacher(name: str, phone: str, text: str, question: str = ""):
     full = f"📩 {name} (+{phone}):\n{text}"
     try:
         # Бесплатно/дешевле, если вы писали боту за последние 24 часа
@@ -342,7 +399,7 @@ def forward_to_teacher(name: str, phone: str, text: str):
             [clean_for_template(f"{name} (+{phone})", 100), clean_for_template(text)],
             TEACHER_LANG,
         )
-    _remember_forward(result, phone)
+    _remember_forward(result, phone, question)
 
 
 def describe_message(msg: dict) -> str:
@@ -583,8 +640,15 @@ def handle_student_message(phone: str, name: str, msg: dict):
         forward_to_teacher(name, phone, f"{text}\n\n⚠️ Ученик грубит или ругается. Бот попросил писать вежливо.")
         return
 
+    _last_question[phone] = text
     answer, source, need_teacher = None, "", False
-    if REPLY_MODE == "ai" and AI_ENABLED:
+    try:
+        answer = learned.find(text)
+    except Exception as e:  # noqa: BLE001
+        log.error("Ошибка поиска выученных ответов: %s", e)
+    if answer is not None:
+        source = "🧠 Бот ответил вашим выученным ответом"
+    elif REPLY_MODE == "ai" and AI_ENABLED:
         if not ai_allowed(phone):
             # Лимит — только на платный ИИ: ученик всё равно получит ответ по шаблону
             source = " (лимит ИИ на сегодня исчерпан)"
@@ -603,7 +667,7 @@ def handle_student_message(phone: str, name: str, msg: dict):
     if COPY_MODE == "needed" and not need_teacher:
         return   # бот справился сам — копию не шлём, бережём бесплатный лимит
     note = "\n\n❗ Нужен ваш ответ" if need_teacher else ""
-    forward_to_teacher(name, phone, f"{text}\n\n{source}:\n{answer}{note}")
+    forward_to_teacher(name, phone, f"{text}\n\n{source}:\n{answer}{note}", question=text)
 
 
 def safe(fn, *args):

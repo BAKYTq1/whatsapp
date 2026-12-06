@@ -36,6 +36,7 @@ os.environ.update({
 logging.disable(logging.CRITICAL)
 
 import bot  # noqa: E402  (импорт после настройки переменных окружения)
+import learned  # noqa: E402
 
 VALID = object()   # «подписать запрос правильным секретом»
 
@@ -375,8 +376,8 @@ class BlockedPhoneTest(BotTestCase):
         self.assertEqual([p for p in self.sent if p["to"] == TEACHER], [])
 
 
-class TeacherCommandsTest(BotTestCase):
-    """Учитель отвечает ученику через бота и блокирует номера командами."""
+class TeacherBase(BotTestCase):
+    """Общая подготовка для тестов команд учителя."""
 
     def setUp(self):
         super().setUp()
@@ -407,6 +408,9 @@ class TeacherCommandsTest(BotTestCase):
 
     def to(self, phone: str) -> list:
         return [p["text"]["body"] for p in self.sent if p["to"] == phone and p["type"] == "text"]
+
+class TeacherCommandsTest(TeacherBase):
+    """Учитель отвечает ученику через бота и блокирует номера командами."""
 
     def test_swipe_reply_goes_to_student(self):
         self.post_webhook(webhook_body(AIBEK, "Оплата качан?", "wamid.q1"))   # ❗ → учителю
@@ -443,3 +447,61 @@ class TeacherCommandsTest(BotTestCase):
     def test_unknown_command_shows_help(self):
         self.teacher_says("/что-то", "wamid.t6")
         self.assertIn("/ответ", self.to(TEACHER)[-1])
+
+
+class LearningTest(TeacherBase):
+    """Учитель ответил через бота → «+» → бот сам отвечает на похожий вопрос."""
+
+    def setUp(self):
+        super().setUp()
+        learned.reset_for_tests([])
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        tmp.close()
+        os.remove(tmp.name)
+        p = mock.patch.object(learned, "LEARNED_FILE", tmp.name)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.remove(tmp.name))
+        for d in (bot._forwarded_q, bot._last_question, bot._to_learn):
+            pd = mock.patch.dict(d, clear=True)
+            pd.start()
+            self.addCleanup(pd.stop)
+
+    def last_id_to(self, phone: str) -> str:
+        return next(f"wamid.out-{i + 1}" for i in range(len(self.sent) - 1, -1, -1) if self.sent[i]["to"] == phone)
+
+    def test_teacher_answer_is_learned_and_reused(self):
+        self.post_webhook(webhook_body(AIBEK, "Экзамен качан болот?", "wamid.l1"))
+        self.teacher_says("Экзамен 20-декабрда", "wamid.l2", reply_to=self.last_id_to(TEACHER))
+        self.assertIn("Экзамен 20-декабрда", self.to(AIBEK)[-1])
+        self.assertIn("Запомнить", self.to(TEACHER)[-1])
+        self.teacher_says("+", "wamid.l3", reply_to=self.last_id_to(TEACHER))
+        self.assertIn("Запомнил", self.to(TEACHER)[-1])
+
+        teacher_msgs = len(self.to(TEACHER))
+        self.post_webhook(webhook_body(NURAI, "экзамен качан болот", "wamid.l4"))
+        self.assertEqual(self.to(NURAI)[-1], "Экзамен 20-декабрда")
+        self.assertEqual(len(self.to(TEACHER)), teacher_msgs)    # учителя больше не дёргаем
+
+    def test_without_plus_nothing_is_learned(self):
+        self.post_webhook(webhook_body(AIBEK, "Экзамен качан болот?", "wamid.l5"))
+        self.teacher_says("Экзамен 20-декабрда", "wamid.l6", reply_to=self.last_id_to(TEACHER))
+        self.assertEqual(learned.all_items(), [])
+        self.post_webhook(webhook_body(NURAI, "экзамен качан болот", "wamid.l7"))
+        self.assertNotEqual(self.to(NURAI)[-1], "Экзамен 20-декабрда")
+
+    def test_list_and_forget(self):
+        learned.add("Экзамен качан?", "20-декабрда")
+        self.teacher_says("/выучено", "wamid.l8")
+        self.assertIn("1. «Экзамен качан?»", self.to(TEACHER)[-1])
+        self.teacher_says("/забыть 1", "wamid.l9")
+        self.assertEqual(learned.all_items(), [])
+
+
+class SimilarityTest(unittest.TestCase):
+    def test_similar_and_different_questions(self):
+        self.assertGreaterEqual(learned.similarity("Экзамен качан болот?", "экзамен качан болот"), 0.7)
+        self.assertGreaterEqual(learned.similarity("Сабак эртең барбы?", "эртең сабак барбы"), 0.7)
+        self.assertLess(learned.similarity("Что такое smtp", "Что такое ftp"), 0.7)
+        self.assertLess(learned.similarity("Сабак эртең барбы?", "эртең экзамен барбы"), 0.7)

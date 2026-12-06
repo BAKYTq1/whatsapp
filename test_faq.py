@@ -77,6 +77,11 @@ class RulesTest(unittest.TestCase):
             ("Как сделать сайт под телефон?", "Телефонго ылайыктоо", False),
             ("Ката чыкты, эмне кылам?", "Ката чыкса", False),
             ("Кодумда катасы бар", "Ката чыкса", False),
+            # вопросы учеников, на которые бот раньше не нашёл ответа
+            ("h1 эмне", "*h1–h6*", False),
+            ("Код жазып анын жыйынтыгын көргөнү лайф сервер жок болуп жт", "VS Code'до *Live Server*", False),
+            ("Live Server иштебей жатат", "VS Code'до *Live Server*", False),
+            ("абзац кантип жасайм", "*<p>*", False),
         ]:
             with self.subTest(text=text):
                 answer, need_teacher = find_answer(text)
@@ -184,6 +189,103 @@ class TeacherQuestionTest(unittest.TestCase):
                 self.assertEqual(is_teacher_question(text), expected)
 
 
+
+class FrontendTopicsTest(unittest.TestCase):
+    """Вопросы по фронтенду попадают в нужную тему, а не к учителю."""
+
+    CASES = [
+        ('meta viewport эмне үчүн керек', '*<meta>*'),
+        ('label менен input кантип байланат', 'Форманын талааларын'),
+        ('alt атрибут эмне', '*Доступность*'),
+        ('&nbsp деген эмне', "HTML'деги атайын"),
+        ('dataset кантип колдонот', 'Атрибуттар менен'),
+        ('форма ичиндеги кнопка не отправляет а страница обновляется', 'Форманын ичиндеги <button>'),
+        ('transform rotate кантип', '*transform*'),
+        ('@keyframes менен анимация жаса', 'Өзүңүздүн анимацияңыз'),
+        ('стиль не применяется', 'CSS иштебесе'),
+        ('text-align center иштебей жатат', 'Текстти жасалгалоо'),
+        ('убрать точки у списка', 'Тизменин чекиттерин'),
+        ('float деген эмне', '*float*'),
+        ('max-width контейнер', 'Өлчөмдөрдү ийкемдүү'),
+        ('flex-wrap кантип', "Flex'тин кошумча"),
+        ('grid auto-fit minmax', "Grid'тин күчтүү"),
+        ('backdrop-filter blur', 'CSS фильтрлер'),
+        ('hex и rgb разница', 'Түстөрдү жазуунун'),
+        ('сбоку белая полоса', 'Браузердин демейки'),
+        ('BEM деген эмне', '*BEM*'),
+        ('элемент пропал', 'Элемент көрүнбөсө'),
+        ('promise then catch', '*Promise*'),
+        ('callback деген эмне', '*Callback*'),
+        ("Cannot read properties of undefined (reading 'map')", '«Cannot read properties'),
+        ('data.map is not a function', '«... is not a function»'),
+        ('Uncaught ReferenceError: x is not defined', '«... is not defined»'),
+        ('Unexpected token', '«Unexpected token'),
+        ('this деген эмне js', '*this*'),
+        ('Object.keys кантип', 'Объектти айлануу'),
+        ('массивде барбы includes', 'Массивден издөө'),
+        ('удалить из массива элемент', 'Массивге кошуу/өчүрүү'),
+        ('объектти көчүрүү deep copy', 'Массивди/объектти көчүрүү'),
+        ('убрать дубликаты из массива', 'Кайталангандарды алып салуу'),
+        ('break continue', 'Циклди башкаруу'),
+        ('рекурсия', '*Рекурсия*'),
+        ('&& и || разница', 'Логикалык операторлор'),
+        ('область видимости', '*Scope*'),
+        ('debounce кантип жазам', '*Debounce*'),
+        ('el.style кантип өзгөртөм', 'JS менен стилди'),
+        ('удалить элемент remove()', 'DOM элементтери менен'),
+        ('querySelectorAll бардык баскычка', 'Бир нече элементке'),
+        ('наверх кнопка scrollTo', 'Скролл менен иштөө'),
+        ('перейти на другую страницу через js', 'Башка бетке өтүү'),
+        ('копировать текст в буфер', 'Текстти буферге'),
+        ('canvas', '*Canvas*'),
+        ('проверка формы email', 'Форманы JS менен'),
+        ('todo list кантип жасайм', 'ToDo тизмеси'),
+        ('onClick react', "React'те окуялар"),
+        ('adjacent JSX elements', 'JSX бир гана'),
+        ('className react', "React'те стилдер"),
+        ('children деген эмне', '*children*'),
+        ('передать данные родителю react', 'Балдан ата-энеге'),
+        ('custom hook', 'Өзүңүздүн хук'),
+        ('useReducer', '*useReducer*'),
+        ('Too many re-renders', 'Токтобой кайра'),
+        ('state не обновляется push', "React'те state'ти түз"),
+        ('Each child in a list should have a unique key prop', '«Each child in a list'),
+        ('loading спиннер react', 'Маалымат жүктөлүп'),
+        ('React.lazy suspense', 'Компонентти кийин'),
+        ('next.js деген эмне', '*Next.js*'),
+        ('zustand', "React'те маалымат башкаруу"),
+        ('console.log два раза react', 'Dev режиминде'),
+        ('что такое package.json', '*package.json*'),
+        ('figma макеттен сайт', 'Figma макетинен'),
+        ('svg деген эмне', '*SVG*'),
+        ('сайт медленно грузится', 'Сайтты тездетүү'),
+        ('в safari по другому', 'Башка браузерде'),
+        ('как найти ошибку', 'Катаны табуу'),
+        ('git stash', "Git'те:"),
+        ('pull request кантип', "Git'те:"),
+        ('commit message кантип жазам', 'Жакшы коммит'),
+        ('jquery', '*jQuery*'),
+        ('npm run build', '*Build*'),
+        ('Салам, flex кантип?', '*Flexbox*'),
+        ('loading lazy деген эмне', 'Сайтты тездетүү'),
+        ('div менен span айырмасы', '*div*'),
+        ('for in менен объектти айлануу', 'Объектти айлануу'),
+        ('h1 эмне', '*h1–h6*'),
+    ]
+
+    def test_frontend_questions_get_right_topic(self):
+        for text, expected_start in self.CASES:
+            with self.subTest(text=text):
+                answer, need_teacher = find_answer(text)
+                self.assertTrue(answer.startswith(expected_start), answer[:80])
+                self.assertFalse(need_teacher)
+
+    def test_short_symbols_do_not_steal_questions(self):
+        for text in ["что??", "Ctrl+Shift+X басам", "лайфхак керек"]:
+            with self.subTest(text=text):
+                answer, _ = find_answer(text)
+                self.assertFalse(answer.startswith(("«Cannot read", "Массивге кошуу", "VS Code'до *Live")), answer[:80])
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -261,3 +363,42 @@ class TypoTest(unittest.TestCase):
         answer, need_teacher = faq.find_answer(text)
         self.assertFalse(need_teacher)
         self.assertIn("бул мен", answer)
+
+    def test_what_can_you_do(self):
+        for text in ["Что ты умеешь", "Эмне кыла аласың", "ты кто"]:
+            answer, need_teacher = faq.find_answer(text)
+            self.assertIn("жардамчы", answer, text)
+            self.assertFalse(need_teacher, text)
+
+
+class ExtraDictionaryTest(unittest.TestCase):
+    """Новые темы из faq_extra.py и что старые темы не сломались."""
+
+    CASES = [
+        ("как сделать стрелочную функцию", "Жебе функция"), ("что такое замыкание", "Замыкание"),
+        ("как сделать модальное окно", "Модалдык"), ("темная тема на сайте", "Караңгы тема"),
+        ("картинка не отображается", "жол (path)"), ("сүрөт чыкпай жатат", "жол (path)"),
+        ("картинка растягивается", "созулбасын"), ("react router кантип", "React Router"),
+        ("как создать новый проект react", "Vite"), ("npm is not recognized", "npm каталары"),
+        ("ошибка cors", "CORS"), ("как сделать сервер на express", "Express"),
+        ("как сделать регистрацию и логин", "Каттоо/кирүү"), ("как отменить коммит", "Артка кайтаруу"),
+        ("как составить резюме", "Жумушка даярдык"), ("иконки как подключить", "Иконкалар"),
+        ("как импортировать компонент", "Модулдар"), ("как вывести текущую дату", "Дата жана убакыт"),
+        ("кнопка не работает", "Баскычты"),
+        # старые темы
+        ("flex кантип иштейт", "Flexbox"), ("css не работает", "CSS файлын"), ("показать картинку", "img"),
+        ("форма регистрации", "Форма мисалы"), ("Что ты умеешь", "жардамчысымын"), ("салам flex кантип", "Flexbox"),
+    ]
+
+    def test_topics(self):
+        for question, expected in self.CASES:
+            self.assertIn(expected.lower(), faq.find_answer(question)[0].lower(), question)
+
+    def test_payment_still_goes_to_teacher(self):
+        for text in ["карта менен төлөсө болобу", "оплатить можно картой", "Оплата качан?"]:
+            self.assertTrue(faq.find_answer(text)[1], text)
+
+    def test_no_false_hits_on_common_words(self):
+        # «пока» не должно ловить «показать», «500» — сумму «1500 сом»
+        self.assertNotIn("Сау болуңуз", faq.find_answer("как показать текст")[0])
+        self.assertNotIn("HTTP", faq.find_answer("1500 сом")[0])
