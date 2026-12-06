@@ -240,6 +240,10 @@ _forwarded = OrderedDict()   # {id сообщения, пересланного 
 _forwarded_q = OrderedDict() # {id пересланного сообщения: вопрос ученика} — чтобы запомнить пару вопрос→ответ
 _last_question = {}          # {телефон: последний вопрос ученика} — для /ответ по номеру
 _to_learn = OrderedDict()    # {id сообщения «✅ Отправлено…»: (вопрос, ответ)} — ждут «+» от учителя
+# Копии, которые не дошли до учителя (он не писал боту 24 часа, а без карты Meta не даёт писать первым).
+# Бот отправит их, как только учитель напишет боту что угодно.
+_pending_copies = deque(maxlen=50)   # [(имя, телефон, текст, вопрос)]
+_pending_lock = threading.Lock()
 _last_from = {}              # {телефон ученика: когда он последний раз писал} — окно 24 часа WhatsApp
 WINDOW_24H = 24 * 3600
 
@@ -314,6 +318,10 @@ def _phone_arg(arg: str) -> str:
 
 
 def handle_teacher_message(msg: dict):
+    try:
+        flush_pending_copies()
+    except Exception as e:  # noqa: BLE001
+        log.error("Отложенные копии: %s", e)
     raw = msg["text"]["body"].strip() if msg.get("type") == "text" else ""
     low = raw.lower()
 
@@ -391,15 +399,37 @@ def handle_teacher_message(msg: dict):
 def forward_to_teacher(name: str, phone: str, text: str, question: str = ""):
     full = f"📩 {name} (+{phone}):\n{text}"
     try:
-        # Бесплатно/дешевле, если вы писали боту за последние 24 часа
+        # Бесплатно, если учитель писал боту за последние 24 часа
         result = send_text(TEACHER_PHONE, full)
-    except Exception:  # окно 24 часа закрыто — шлём через шаблон
-        result = send_template(
-            TEACHER_PHONE, TEMPLATE_FORWARD,
-            [clean_for_template(f"{name} (+{phone})", 100), clean_for_template(text)],
-            TEACHER_LANG,
-        )
+    except Exception:  # окно 24 часа закрыто — пробуем шаблон
+        try:
+            result = send_template(
+                TEACHER_PHONE, TEMPLATE_FORWARD,
+                [clean_for_template(f"{name} (+{phone})", 100), clean_for_template(text)],
+                TEACHER_LANG,
+            )
+        except Exception as e:  # noqa: BLE001 — шаблона нет или нет способа оплаты: копим до сообщения учителя
+            with _pending_lock:
+                _pending_copies.append((name, phone, text, question))
+            log.warning("Копия для учителя отложена (%d в очереди): %s", len(_pending_copies), e)
+            return
     _remember_forward(result, phone, question)
+
+
+def flush_pending_copies():
+    """Учитель написал боту — окно 24 часа открыто, отправляем накопившиеся копии."""
+    with _pending_lock:
+        items = list(_pending_copies)
+        _pending_copies.clear()
+    if not items:
+        return
+    send_text(TEACHER_PHONE, f"📬 Пока вас не было, пришло вопросов: {len(items)}. Пересылаю:")
+    for name, phone, text, question in items:
+        try:
+            result = send_text(TEACHER_PHONE, f"📩 {name} (+{phone}):\n{text}")
+            _remember_forward(result, phone, question)
+        except Exception as e:  # noqa: BLE001
+            log.error("Не удалось отправить отложенную копию: %s", e)
 
 
 def describe_message(msg: dict) -> str:

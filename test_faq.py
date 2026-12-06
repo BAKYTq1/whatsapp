@@ -194,6 +194,8 @@ class FrontendTopicsTest(unittest.TestCase):
     """Вопросы по фронтенду попадают в нужную тему, а не к учителю."""
 
     CASES = [
+        ('сен кимсин', 'Мен Okurmen Academy'),
+        ('Сиз кимсиз?', 'Мен Okurmen Academy'),
         ('meta viewport эмне үчүн керек', '*<meta>*'),
         ('label менен input кантип байланат', 'Форманын талааларын'),
         ('alt атрибут эмне', '*Доступность*'),

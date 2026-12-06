@@ -357,6 +357,34 @@ class GeminiRetryTest(unittest.TestCase):
         self.assertIn("gemini-flash-lite-latest", calls[2])
 
 
+
+class PendingCopiesTest(BotTestCase):
+    """Без карты Meta не даёт боту писать учителю первым: копии копятся и уходят, когда учитель напишет."""
+
+    def setUp(self):
+        super().setUp()
+        self.teacher_window_open = False
+        bot._pending_copies.clear()
+        self.addCleanup(bot._pending_copies.clear)
+
+    def _fake_post(self, payload: dict) -> dict:
+        if payload.get("to") == TEACHER and not self.teacher_window_open:
+            raise RuntimeError({"error": {"code": 131047, "message": "Re-engagement message"}})
+        return super()._fake_post(payload)
+
+    def test_copy_waits_until_teacher_writes(self):
+        self.post_webhook(webhook_body(AIBEK, "абракадабра непонятно", "wamid.pend-1"))
+        self.assertEqual([p for p in self.sent if p["to"] == TEACHER], [])   # не дошло
+        self.assertEqual(len(bot._pending_copies), 1)
+        self.assertEqual(len([p for p in self.sent if p["to"] == AIBEK]), 1)   # ученик ответ получил
+
+        self.teacher_window_open = True              # учитель написал «салам»
+        self.post_webhook(webhook_body(TEACHER, "салам", "wamid.pend-2"))
+        to_teacher = [p["text"]["body"] for p in self.sent if p["to"] == TEACHER]
+        self.assertTrue(to_teacher[0].startswith("📬"), to_teacher)
+        self.assertIn("абракадабра", to_teacher[1])
+        self.assertEqual(len(bot._pending_copies), 0)
+
 if __name__ == "__main__":
     unittest.main()
 
